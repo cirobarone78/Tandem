@@ -1092,6 +1092,88 @@ export async function importExternalAgentSession(cwd, options = {}) {
   });
 }
 
+const MODEL_LIST_TIMEOUT_MS = 3000;
+const MODEL_LIST_MAX_PAGES = 5;
+
+function emitEffortValidationSkip(onProgress, effort, reason) {
+  emitProgress(
+    onProgress,
+    `Warning: skipping reasoning-effort validation (${reason}); dispatching effort "${effort}" as requested.`,
+    "starting"
+  );
+}
+
+async function fetchModelCatalog(client) {
+  // includeHidden: the default model/list only returns picker-visible models, so a
+  // hidden model passed via --model would otherwise dodge validation. The catalog is
+  // paginated; follow nextCursor under ONE shared deadline. A partial catalog can only
+  // cause a fail-open skip for models on unfetched pages — never a false rejection.
+  const deadline = Date.now() + MODEL_LIST_TIMEOUT_MS;
+  const entries = [];
+  let cursor = null;
+  for (let page = 0; page < MODEL_LIST_MAX_PAGES; page += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      break;
+    }
+    const requestPromise = client.request("model/list", cursor ? { includeHidden: true, cursor } : { includeHidden: true });
+    requestPromise.catch(() => {});
+    let timer;
+    let response = null;
+    try {
+      response = await Promise.race([
+        requestPromise,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), remaining);
+        })
+      ]);
+    } catch {
+      response = null;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!response || !Array.isArray(response.data)) {
+      break;
+    }
+    entries.push(...response.data);
+    cursor = response.nextCursor ?? null;
+    if (!cursor) {
+      break;
+    }
+  }
+  return entries.length > 0 ? entries : null;
+}
+
+function assertCatalogSupportsEffort(entries, resolvedModel, effort, onProgress) {
+  if (!entries) {
+    emitEffortValidationSkip(onProgress, effort, "model catalog unavailable or malformed");
+    return;
+  }
+  if (!resolvedModel) {
+    emitEffortValidationSkip(onProgress, effort, "could not resolve the target model");
+    return;
+  }
+  const entry = entries.find((item) => item && (item.id === resolvedModel || item.model === resolvedModel));
+  if (!entry) {
+    emitEffortValidationSkip(onProgress, effort, `model "${resolvedModel}" is not in the model catalog`);
+    return;
+  }
+  const supported = Array.isArray(entry.supportedReasoningEfforts)
+    ? entry.supportedReasoningEfforts
+        .map((item) => item?.reasoningEffort)
+        .filter((value) => typeof value === "string" && value)
+    : [];
+  if (supported.length === 0) {
+    emitEffortValidationSkip(onProgress, effort, `model "${resolvedModel}" reports no reasoning-effort catalog`);
+    return;
+  }
+  if (!supported.includes(effort)) {
+    throw new Error(
+      `Model "${resolvedModel}" does not support reasoning effort "${effort}". Supported: ${supported.join(", ")}.`
+    );
+  }
+}
+
 export async function runAppServerTurn(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
@@ -1100,8 +1182,21 @@ export async function runAppServerTurn(cwd, options = {}) {
 
   return withAppServer(cwd, async (client) => {
     let threadId;
+    // Validate only an explicit --model/--effort pair. Without --model the target is
+    // whatever the server resolves (the config.toml default on fresh dispatches, the
+    // thread's own model on resume) — the catalog's global isDefault entry is NOT that
+    // model, so guessing here falsely rejects documented flows.
+    const shouldValidateEffort = Boolean(options.effort) && Boolean(options.model);
+    const catalogEntries = shouldValidateEffort ? await fetchModelCatalog(client) : null;
 
     if (options.resumeThreadId) {
+      // Validate the model that turn/start will actually receive, before thread/resume
+      // has any side effect. The resume response's model is NOT that model (it reports
+      // the config default / prior thread state), so checking it can both falsely reject
+      // a valid requested pair and approve an unsupported one.
+      if (shouldValidateEffort) {
+        assertCatalogSupportsEffort(catalogEntries, options.model, options.effort, options.onProgress);
+      }
       emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
       const response = await resumeThread(client, options.resumeThreadId, cwd, {
         model: options.model,
@@ -1110,6 +1205,9 @@ export async function runAppServerTurn(cwd, options = {}) {
       });
       threadId = response.thread.id;
     } else {
+      if (shouldValidateEffort) {
+        assertCatalogSupportsEffort(catalogEntries, options.model, options.effort, options.onProgress);
+      }
       emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
       const response = await startThread(client, cwd, {
         model: options.model,
