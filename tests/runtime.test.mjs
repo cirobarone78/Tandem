@@ -6,8 +6,13 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { initGitRepo, makeTempDir as createTempDir, run } from "./helpers.mjs";
+import { handleCancel } from "../plugins/codex/scripts/codex-companion.mjs";
+import { cleanupSessionJobs } from "../plugins/codex/scripts/session-lifecycle-hook.mjs";
+import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
+import { isBrokerRequestAllowedDuringShutdown } from "../plugins/codex/scripts/app-server-broker.mjs";
+import { ensureBrokerSession, loadBrokerSession, saveBrokerSession, sendBrokerShutdown, teardownBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { captureProcessOwnership, terminateProcessGroup } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -15,6 +20,213 @@ const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
 const SCRIPT = path.join(PLUGIN_ROOT, "scripts", "codex-companion.mjs");
 const STOP_HOOK = path.join(PLUGIN_ROOT, "scripts", "stop-review-gate-hook.mjs");
 const SESSION_HOOK = path.join(PLUGIN_ROOT, "scripts", "session-lifecycle-hook.mjs");
+const runtimeTempDirs = new Set();
+const runtimePluginDataDir = createTempDir("codex-plugin-runtime-state-");
+process.env.CLAUDE_PLUGIN_DATA = runtimePluginDataDir;
+
+function makeTempDir(prefix) {
+  const tempDir = createTempDir(prefix);
+  runtimeTempDirs.add(tempDir);
+  return tempDir;
+}
+
+test.after(() => {
+  const cleanupFailures = [];
+
+  for (const cwd of [ROOT, ...runtimeTempDirs]) {
+    if (!loadBrokerSession(cwd)) {
+      continue;
+    }
+
+    const cleanup = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
+      cwd,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", cwd })
+    });
+    if (cleanup.status !== 0 || loadBrokerSession(cwd)) {
+      cleanupFailures.push({ cwd, status: cleanup.status, stderr: cleanup.stderr });
+    }
+  }
+
+  assert.deepEqual(cleanupFailures, []);
+});
+
+test("broker rejects queued work after shutdown begins", () => {
+  assert.equal(isBrokerRequestAllowedDuringShutdown(true, { id: 2, method: "thread/list" }), false);
+  assert.equal(isBrokerRequestAllowedDuringShutdown(true, { id: 3, method: "broker/shutdown" }), true);
+  assert.equal(isBrokerRequestAllowedDuringShutdown(false, { id: 4, method: "thread/list" }), true);
+});
+
+test("fake app-server crash reclaims an observed regrouped helper without replacement", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir, "crash-with-regrouped-helper");
+  const env = buildEnv(binDir);
+  const child = spawn("codex", ["app-server"], {
+    cwd: repo,
+    env,
+    detached: true,
+    stdio: ["pipe", "pipe", "ignore"]
+  });
+  child.stdout.setEncoding("utf8");
+  let buffer = "";
+  const initialized = new Promise((resolve, reject) => {
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline === -1) {
+        return;
+      }
+      resolve(JSON.parse(buffer.slice(0, newline)));
+    });
+    child.once("error", reject);
+  });
+  child.stdin.write(`${JSON.stringify({ id: 1, method: "initialize", params: { capabilities: {} } })}\n`);
+  const response = await initialized;
+  assert.equal(response.id, 1);
+  await waitFor(() => fs.existsSync(fakeStatePath) && JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).helperPids?.length === 1);
+  const helperPid = JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).helperPids[0];
+  t.after(() => {
+    try {
+      process.kill(helperPid, "SIGKILL");
+    } catch {
+      // Ignore the helper after cleanup.
+    }
+  });
+  let ownershipSnapshot;
+  try {
+    ownershipSnapshot = captureProcessOwnership(child.pid, { env });
+  } catch (error) {
+    if (error?.code === "PROCESS_TABLE_UNAVAILABLE") {
+      t.skip(`process table unavailable: ${error.message}`);
+      return;
+    }
+    throw error;
+  }
+  await new Promise((resolve) => child.once("exit", resolve));
+  const outcome = await terminateProcessGroup(child.pid, { ownershipSnapshot, env });
+
+  assert.equal(outcome.verified, false);
+  assert.deepEqual(outcome.survivors, []);
+  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).appServerStarts, 1);
+});
+
+test("shared broker reclaims a post-snapshot helper before allowing replacement", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir, "crash-with-post-snapshot-helper");
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_BROKER_CHILD_IDLE_MS: "1000"
+  };
+  const brokerSession = await ensureBrokerSession(repo, { env });
+  if (!brokerSession) {
+    t.skip("broker socket unavailable in this sandbox");
+    return;
+  }
+  t.after(() => {
+    run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo })
+    });
+    if (fs.existsSync(fakeStatePath)) {
+      const state = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+      for (const helperPid of state.helperPids || []) {
+        try {
+          process.kill(helperPid, "SIGKILL");
+        } catch {
+          // Ignore helpers already terminated by group cleanup.
+        }
+      }
+    }
+  });
+
+  function isLive(pid) {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error?.code !== "ESRCH";
+    }
+  }
+
+  const client = await CodexAppServerClient.connect(repo, { env });
+  await client.request("thread/list", { cwd: repo });
+  await waitFor(() => {
+    if (!fs.existsSync(fakeStatePath)) {
+      return false;
+    }
+    const state = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+    return state.helperPids?.length === 1 && state.appServerPids?.length === 1;
+  });
+
+  const firstState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  const appServerPid = firstState.appServerPids[0];
+  const helperPid = firstState.helperPids[0];
+  await waitFor(() => !isLive(appServerPid));
+  await waitFor(() => !isLive(helperPid));
+
+  const replacementResponse = await waitFor(async () => {
+    try {
+      const replacementClient = await CodexAppServerClient.connect(repo, { env });
+      try {
+        return await replacementClient.request("thread/list", { cwd: repo });
+      } finally {
+        await replacementClient.close();
+      }
+    } catch (error) {
+      if (error?.rpcCode === -32002) {
+        return false;
+      }
+      throw error;
+    }
+  });
+
+  assert.ok(Array.isArray(replacementResponse.data));
+  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).appServerStarts, 2);
+});
+
+test("broker shutdown completes without starting a second app-server", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir, "with-resistant-helper");
+  const env = buildEnv(binDir);
+  const brokerSocketPath = path.join("/private/tmp", `cxc-p1c-${process.pid}-${Date.now()}.sock`);
+  const brokerSession = await ensureBrokerSession(repo, {
+    env,
+    createBrokerEndpoint: () => `unix:${brokerSocketPath}`
+  });
+  if (!brokerSession) {
+    t.skip("broker socket unavailable in this sandbox");
+    return;
+  }
+  assert.ok(brokerSession.pid);
+  t.after(() => {
+    run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo })
+    });
+  });
+
+  const client = await CodexAppServerClient.connect(repo, { env });
+  await client.request("thread/list", { cwd: repo });
+  const appServerStartsBeforeShutdown = JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).appServerStarts;
+  assert.equal(appServerStartsBeforeShutdown, 1);
+  await sendBrokerShutdown(brokerSession.endpoint);
+  await waitFor(() => {
+    try {
+      process.kill(brokerSession.pid, 0);
+      return false;
+    } catch (error) {
+      return error?.code === "ESRCH";
+    }
+  });
+  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).appServerStarts, appServerStartsBeforeShutdown);
+});
 
 async function waitFor(predicate, { timeoutMs = 5000, intervalMs = 50 } = {}) {
   const start = Date.now();
@@ -26,6 +238,90 @@ async function waitFor(predicate, { timeoutMs = 5000, intervalMs = 50 } = {}) {
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
   throw new Error("Timed out waiting for condition.");
+}
+
+function installSlowRejectFakeCodex(binDir) {
+  installFakeCodex(binDir, "slow-reject");
+  const scriptPath = path.join(binDir, "codex");
+  const marker = "const turnId = nextTurnId(state);";
+  const source = fs.readFileSync(scriptPath, "utf8");
+  // The marker also appears in the review/start handler; anchor the patch to
+  // the turn/start case so the injection lands in the right handler.
+  const caseStart = source.indexOf('case "turn/start"');
+  assert.ok(caseStart !== -1);
+  const markerAt = source.indexOf(marker, caseStart);
+  assert.ok(markerAt !== -1);
+  fs.writeFileSync(
+    scriptPath,
+    source.slice(0, markerAt) +
+      source.slice(markerAt).replace(
+        marker,
+      `if (BEHAVIOR === "slow-reject") {
+          state.turnRejectPending = true;
+          saveState(state);
+          setTimeout(() => {
+            const current = loadState();
+            send({ id: message.id, error: { code: -32000, message: "slow fake turn rejected" } });
+            current.turnRejectPending = false;
+            current.turnRejectSent = true;
+            saveState(current);
+          }, 400);
+          break;
+        }
+
+        ${marker}`
+      ),
+    "utf8"
+  );
+}
+
+function installInitializeErrorFakeCodex(binDir) {
+  installFakeCodex(binDir, "initialize-rpc-error");
+  const scriptPath = path.join(binDir, "codex");
+  let source = fs.readFileSync(scriptPath, "utf8");
+  const startsMarker = "bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;";
+  assert.ok(source.includes(startsMarker));
+  source = source.replace(
+    startsMarker,
+    `${startsMarker}
+bootState.appServerPids = [...(bootState.appServerPids || []), process.pid];`
+  );
+  const initializeMarker = `      case "initialize":
+        state.capabilities = message.params.capabilities || null;`;
+  assert.ok(source.includes(initializeMarker));
+  source = source.replace(
+    initializeMarker,
+    `      case "initialize":
+        if (BEHAVIOR === "initialize-rpc-error") {
+          send({ id: message.id, error: { code: -32010, message: "initialize failed" } });
+          break;
+        }
+        state.capabilities = message.params.capabilities || null;`
+  );
+  fs.writeFileSync(scriptPath, source, "utf8");
+}
+
+function instrumentSlowFakeTurnState(binDir) {
+  const scriptPath = path.join(binDir, "codex");
+  const source = fs.readFileSync(scriptPath, "utf8");
+  const delayedTurn = "emitTurnCompletedLater(thread.id, turnId, items, 400);";
+  assert.ok(source.includes(delayedTurn));
+  fs.writeFileSync(
+    scriptPath,
+    source.replace(
+      delayedTurn,
+      `state.turnInFlight = true;
+          saveState(state);
+          ${delayedTurn}`
+    ).replace(
+      "emitTurnCompleted(threadId, turnId, item);",
+      `emitTurnCompleted(threadId, turnId, item);
+    const currentState = loadState();
+    currentState.turnInFlight = false;
+    saveState(currentState);`
+    ),
+    "utf8"
+  );
 }
 
 test("setup reports ready when fake codex is installed and authenticated", () => {
@@ -1551,6 +1847,7 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
     stdio: "ignore"
   });
   sleeper.unref();
+  const ownershipSnapshot = captureProcessOwnership(sleeper.pid, { cwd: workspace });
 
   t.after(() => {
     try {
@@ -1574,6 +1871,9 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
         id: "task-live",
         status: "running",
         title: "Codex Task",
+        pid: sleeper.pid,
+        processIdentity: ownershipSnapshot.rootIdentity,
+        ownershipSnapshot,
         logFile
       },
       null,
@@ -1595,6 +1895,8 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
             jobClass: "task",
             summary: "Investigate flaky test",
             pid: sleeper.pid,
+            processIdentity: ownershipSnapshot.rootIdentity,
+            ownershipSnapshot,
             logFile,
             createdAt: "2026-03-18T15:30:00.000Z",
             startedAt: "2026-03-18T15:30:01.000Z",
@@ -1632,6 +1934,81 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
   const stored = JSON.parse(fs.readFileSync(jobFile, "utf8"));
   assert.equal(stored.status, "cancelled");
   assert.match(fs.readFileSync(logFile, "utf8"), /Cancelled by user/);
+});
+
+test("unverified cleanup preserves cancel, session, and broker ownership records", async () => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  const jobsDir = path.join(stateDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const logFile = path.join(jobsDir, "task-live.log");
+  const jobFile = path.join(jobsDir, "task-live.json");
+  const job = {
+    id: "task-live",
+    status: "running",
+    phase: "running",
+    title: "Codex Task",
+    sessionId: "sess-current",
+    pid: 123,
+    processIdentity: "123@old",
+    logFile
+  };
+  fs.writeFileSync(logFile, "starting\n", "utf8");
+  fs.writeFileSync(jobFile, `${JSON.stringify(job, null, 2)}\n`, "utf8");
+  fs.writeFileSync(
+    path.join(stateDir, "state.json"),
+    `${JSON.stringify({ version: 1, config: { stopReviewGate: false }, jobs: [job] }, null, 2)}\n`,
+    "utf8"
+  );
+
+  const cleanupOutcome = {
+    attempted: true,
+    delivered: true,
+    verified: false,
+    degraded: true,
+    survivors: [123],
+    survivorIdentities: ["123@old"]
+  };
+  await assert.rejects(
+    handleCancel(["task-live", "--cwd", workspace, "--json"], {
+      interruptAppServerTurnImpl: async () => ({ attempted: false, interrupted: false }),
+      terminateProcessTreeImpl: async () => cleanupOutcome
+    }),
+    /ownership records were preserved for retry/
+  );
+  let state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  assert.equal(state.jobs[0].status, "running");
+  assert.equal(state.jobs[0].pid, 123);
+  assert.deepEqual(state.jobs[0].cleanupOutcome.survivorIdentities, ["123@old"]);
+
+  const sessionCleanup = await cleanupSessionJobs(workspace, "sess-current", {
+    terminateProcessTreeImpl: async () => cleanupOutcome
+  });
+  assert.equal(sessionCleanup.verified, false);
+  state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  assert.equal(state.jobs[0].pid, 123);
+  assert.equal(fs.existsSync(jobFile), true);
+
+  const sessionDir = path.join(workspace, "broker-session");
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const pidFile = path.join(sessionDir, "broker.pid");
+  const brokerLog = path.join(sessionDir, "broker.log");
+  const endpointPath = path.join(sessionDir, "broker.sock");
+  fs.writeFileSync(pidFile, "456\n", "utf8");
+  fs.writeFileSync(brokerLog, "broker\n", "utf8");
+  fs.writeFileSync(endpointPath, "socket-marker\n", "utf8");
+  const brokerCleanup = await teardownBrokerSession({
+    endpoint: `unix:${endpointPath}`,
+    pidFile,
+    logFile: brokerLog,
+    sessionDir,
+    pid: 456,
+    killProcess: async () => cleanupOutcome
+  });
+  assert.equal(brokerCleanup.verified, false);
+  assert.equal(fs.existsSync(pidFile), true);
+  assert.equal(fs.existsSync(brokerLog), true);
+  assert.equal(fs.existsSync(endpointPath), true);
 });
 
 test("cancel without a job id ignores active jobs from other Claude sessions", () => {
@@ -1830,7 +2207,21 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
     stdio: "ignore"
   });
   sleeper.unref();
-  fs.writeFileSync(runningJobFile, JSON.stringify({ id: "review-running" }, null, 2), "utf8");
+  const ownershipSnapshot = captureProcessOwnership(sleeper.pid, { cwd: repo });
+  fs.writeFileSync(
+    runningJobFile,
+    JSON.stringify(
+      {
+        id: "review-running",
+        pid: sleeper.pid,
+        processIdentity: ownershipSnapshot.rootIdentity,
+        ownershipSnapshot
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
 
   t.after(() => {
     try {
@@ -1866,6 +2257,8 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
             title: "Codex Review",
             sessionId: "sess-current",
             pid: sleeper.pid,
+            processIdentity: ownershipSnapshot.rootIdentity,
+            ownershipSnapshot,
             logFile: runningLog,
             createdAt: "2026-03-18T15:32:00.000Z",
             updatedAt: "2026-03-18T15:33:00.000Z"
@@ -2159,6 +2552,302 @@ test("commands lazily start and reuse one shared app-server after first use", as
     })
   });
   assert.equal(cleanup.status, 0, cleanup.stderr);
+});
+
+test("shared broker clears a disconnected stream after its request rejects", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+
+  installSlowRejectFakeCodex(binDir);
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_BROKER_CHILD_IDLE_MS: "1000"
+  };
+  t.after(() => {
+    run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo })
+    });
+  });
+
+  const clientA = await CodexAppServerClient.connect(repo, { env });
+  const started = await clientA.request("thread/start", { cwd: repo, ephemeral: true });
+  const pendingTurn = clientA
+    .request("turn/start", {
+      threadId: started.thread.id,
+      input: [{ type: "text", text: "reject this turn after the client disconnects" }]
+    })
+    .catch(() => null);
+
+  await waitFor(() => {
+    if (!fs.existsSync(fakeStatePath)) {
+      return false;
+    }
+    return JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).turnRejectPending === true;
+  });
+  await clientA.close();
+  await pendingTurn;
+
+  await waitFor(() => {
+    if (!fs.existsSync(fakeStatePath)) {
+      return false;
+    }
+    return JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).turnRejectSent === true;
+  });
+
+  const clientB = await CodexAppServerClient.connect(repo, { env });
+  t.after(() => clientB.close().catch(() => {}));
+  const response = await waitFor(async () => {
+    try {
+      return await clientB.request("thread/list", { cwd: repo });
+    } catch (error) {
+      if (error.rpcCode === -32001) {
+        return false;
+      }
+      throw error;
+    }
+  }, { timeoutMs: 1500, intervalMs: 20 });
+  assert.ok(Array.isArray(response.data));
+});
+
+test("shared broker cleans up an app-server whose initialization returns an RPC error", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+
+  installInitializeErrorFakeCodex(binDir);
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_BROKER_CHILD_IDLE_MS: "100"
+  };
+  const brokerSession = await ensureBrokerSession(repo, { env });
+  t.after(() => {
+    if (brokerSession) {
+      run("node", [SESSION_HOOK, "SessionEnd"], {
+        cwd: repo,
+        env,
+        input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo })
+      });
+    }
+    if (fs.existsSync(fakeStatePath)) {
+      const state = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+      for (const pid of state.appServerPids || []) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Ignore children already terminated by the cleanup path.
+        }
+      }
+    }
+  });
+
+  async function requestUntilInitializationFails() {
+    const request = brokerSession
+      ? (() => {
+          const client = CodexAppServerClient.connect(repo, { env });
+          return client.then((connectedClient) => connectedClient.request("thread/list", { cwd: repo }));
+        })()
+      : CodexAppServerClient.connect(repo, { env, disableBroker: true });
+    await assert.rejects(
+      request,
+      (error) =>
+        (error.rpcCode === -32010 && /initialize failed/.test(error.message)) ||
+        (error.rpcCode === -32002 && /refusing to spawn a replacement child/i.test(error.message))
+    );
+  }
+
+  function loadFakeState() {
+    return JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  }
+
+  function isLive(pid) {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error?.code !== "ESRCH";
+    }
+  }
+
+  await requestUntilInitializationFails();
+  await waitFor(() => {
+    const state = loadFakeState();
+    return state.appServerStarts === 1 && state.appServerPids?.length === 1 && !isLive(state.appServerPids[0]);
+  });
+
+  await requestUntilInitializationFails();
+  await waitFor(() => {
+    const state = loadFakeState();
+    return state.appServerStarts <= 2 && state.appServerPids?.length <= 2 && state.appServerPids.every((pid) => !isLive(pid));
+  });
+});
+
+test("shared broker releases its idle app-server child and restarts it on demand", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+
+  installFakeCodex(binDir, "with-helper-child");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_BROKER_CHILD_IDLE_MS: "100"
+  };
+
+  const review = run("node", [SCRIPT, "review"], {
+    cwd: repo,
+    env
+  });
+  assert.equal(review.status, 0, review.stderr);
+
+  const firstSession = loadBrokerSession(repo);
+  assert.ok(firstSession?.pid);
+  t.after(() => {
+    run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({
+        hook_event_name: "SessionEnd",
+        cwd: repo
+      })
+    });
+    if (fs.existsSync(fakeStatePath)) {
+      const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+      for (const helperPid of fakeState.helperPids || []) {
+        try {
+          process.kill(helperPid, "SIGTERM");
+        } catch {
+          // Ignore helpers already terminated with their app-server group.
+        }
+      }
+    }
+  });
+
+  const firstFakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  const firstHelperPid = firstFakeState.helperPids?.[0];
+  assert.ok(firstHelperPid);
+  await waitFor(() => {
+    try {
+      process.kill(firstHelperPid, 0);
+      return false;
+    } catch (error) {
+      return error?.code === "ESRCH";
+    }
+  });
+
+  const adversarial = run("node", [SCRIPT, "adversarial-review"], {
+    cwd: repo,
+    env
+  });
+  assert.equal(adversarial.status, 0, adversarial.stderr);
+
+  const secondSession = loadBrokerSession(repo);
+  assert.equal(secondSession?.pid, firstSession.pid);
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.equal(fakeState.appServerStarts, 2);
+  assert.equal(fakeState.helperPids.length, 2);
+});
+
+test("identity capture failure cleans the owned app-server tree and reports unverified cleanup", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+
+  installFakeCodex(binDir, "with-helper-child");
+  const env = buildEnv(binDir);
+  await assert.rejects(
+    CodexAppServerClient.connect(repo, {
+      disableBroker: true,
+      env,
+      captureProcessOwnershipImpl() {
+        throw new Error("identity lookup injected failure");
+      }
+    }),
+    (error) => error.cleanupOutcome?.verified === false && error.cleanupOutcome?.degraded === true
+  );
+
+  const helperPid = JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).helperPids[0];
+  function isRunning(pid) {
+    const result = run("/bin/ps", ["-o", "stat=", "-p", String(pid)]);
+    return result.status === 0 && !result.stdout.trim().startsWith("Z");
+  }
+  await waitFor(() => {
+    return !isRunning(helperPid);
+  });
+  const state = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.equal(state.appServerStarts, 1);
+  t.after(() => {
+    try {
+      process.kill(helperPid, "SIGKILL");
+    } catch {
+      // Ignore the helper after cleanup.
+    }
+  });
+});
+
+test("shared broker keeps active work alive after its client disconnects", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+
+  installFakeCodex(binDir, "slow-task-with-helper-child");
+  instrumentSlowFakeTurnState(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_BROKER_CHILD_IDLE_MS: "100"
+  };
+  t.after(() => {
+    run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo })
+    });
+  });
+
+  const client = await CodexAppServerClient.connect(repo, { env });
+  const started = await client.request("thread/start", { cwd: repo, ephemeral: true });
+  await client.request("turn/start", {
+    threadId: started.thread.id,
+    input: [{ type: "text", text: "finish after the client disconnects" }]
+  });
+  await client.close();
+
+  const initialState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  const helperPid = initialState.helperPids?.[0];
+  assert.ok(helperPid);
+
+  await waitFor(() => {
+    if (JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).turnInFlight !== true) {
+      return false;
+    }
+    try {
+      process.kill(helperPid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  await waitFor(() => {
+    try {
+      process.kill(helperPid, 0);
+      return false;
+    } catch (error) {
+      return error?.code === "ESRCH";
+    }
+  });
 });
 
 test("setup reuses an existing shared app-server without starting another one", () => {

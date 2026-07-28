@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import {
@@ -24,7 +24,7 @@ import {
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, captureProcessOwnership, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
@@ -686,11 +686,27 @@ function enqueueBackgroundTask(cwd, job, request) {
   appendLogLine(logFile, "Queued for background execution.");
 
   const child = spawnDetachedTaskWorker(cwd, job.id);
+  let ownershipSnapshot = null;
+  let ownershipCaptureFailed = false;
+  if (process.platform !== "win32") {
+    try {
+      ownershipSnapshot = captureProcessOwnership(child.pid ?? Number.NaN, {
+        cwd,
+        env: process.env
+      });
+      ownershipCaptureFailed = !ownershipSnapshot?.rootIdentity;
+    } catch {
+      ownershipCaptureFailed = true;
+    }
+  }
   const queuedRecord = {
     ...job,
     status: "queued",
     phase: "queued",
     pid: child.pid ?? null,
+    processIdentity: ownershipSnapshot?.rootIdentity ?? null,
+    ownershipSnapshot,
+    ownershipCaptureFailed,
     logFile,
     request
   };
@@ -960,7 +976,7 @@ function handleTaskResumeCandidate(argv) {
   outputCommandResult(payload, rendered, options.json);
 }
 
-async function handleCancel(argv) {
+export async function handleCancel(argv, dependencies = {}) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
     booleanOptions: ["json"]
@@ -973,7 +989,7 @@ async function handleCancel(argv) {
   const threadId = existing.threadId ?? job.threadId ?? null;
   const turnId = existing.turnId ?? job.turnId ?? null;
 
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
+  const interrupt = await (dependencies.interruptAppServerTurnImpl ?? interruptAppServerTurn)(cwd, { threadId, turnId });
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,
@@ -983,7 +999,41 @@ async function handleCancel(argv) {
     );
   }
 
-  terminateProcessTree(job.pid ?? Number.NaN);
+  const expectedRootIdentity = existing.processIdentity ?? job.processIdentity ?? null;
+  const ownershipSnapshot = existing.ownershipSnapshot ?? job.ownershipSnapshot ?? null;
+  const ownershipCaptureFailed =
+    existing.ownershipCaptureFailed === true || job.ownershipCaptureFailed === true;
+  const cleanupOutcome = await (dependencies.terminateProcessTreeImpl ?? terminateProcessTree)(job.pid ?? Number.NaN, {
+    expectedRootIdentity,
+    ownershipSnapshot,
+    requireVerifiedOwnership: ownershipCaptureFailed
+  });
+  if (cleanupOutcome?.verified !== true) {
+    const failureMessage =
+      ownershipCaptureFailed && !expectedRootIdentity && !ownershipSnapshot?.rootIdentity
+        ? `Job ${job.id} could not be verified as owned and was left alone.`
+        : `Unable to verify cleanup for ${job.id}; ownership records were preserved for retry.`;
+    appendLogLine(job.logFile, failureMessage);
+    const recoveryRecord = {
+      ...existing,
+      ...job,
+      status: job.status,
+      phase: "cleanup-pending",
+      pid: job.pid ?? existing.pid ?? null,
+      cleanupOutcome,
+      cleanupFailure: failureMessage
+    };
+    writeJobFile(workspaceRoot, job.id, recoveryRecord);
+    upsertJob(workspaceRoot, {
+      id: job.id,
+      status: job.status,
+      phase: "cleanup-pending",
+      pid: job.pid ?? existing.pid ?? null,
+      cleanupOutcome,
+      cleanupFailure: failureMessage
+    });
+    throw new Error(failureMessage);
+  }
   appendLogLine(job.logFile, "Cancelled by user.");
 
   const completedAt = nowIso();
@@ -1066,8 +1116,10 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`${message}\n`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  main().catch((error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`${message}\n`);
+    process.exitCode = 1;
+  });
+}

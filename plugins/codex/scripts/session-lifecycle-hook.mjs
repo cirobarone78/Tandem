@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import process from "node:process";
+import { pathToFileURL } from "node:url";
 
 import { terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
@@ -13,7 +14,7 @@ import {
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
-import { loadState, resolveStateFile, saveState } from "./lib/state.mjs";
+import { loadState, resolveStateFile, saveState, writeJobFile } from "./lib/state.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -39,39 +40,86 @@ function appendEnvVar(name, value) {
   fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
 }
 
-function cleanupSessionJobs(cwd, sessionId) {
+export async function cleanupSessionJobs(cwd, sessionId, dependencies = {}) {
   if (!cwd || !sessionId) {
-    return;
+    return { verified: true, failures: [] };
   }
 
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const stateFile = resolveStateFile(workspaceRoot);
   if (!fs.existsSync(stateFile)) {
-    return;
+    return { verified: true, failures: [] };
   }
 
   const state = loadState(workspaceRoot);
   const removedJobs = state.jobs.filter((job) => job.sessionId === sessionId);
   if (removedJobs.length === 0) {
-    return;
+    return { verified: true, failures: [] };
   }
 
+  const terminate = dependencies.terminateProcessTreeImpl ?? terminateProcessTree;
+  const retainedJobs = [];
+  const failures = [];
   for (const job of removedJobs) {
     const stillRunning = job.status === "queued" || job.status === "running";
     if (!stillRunning) {
       continue;
     }
     try {
-      terminateProcessTree(job.pid ?? Number.NaN);
-    } catch {
-      // Ignore teardown failures during session shutdown.
+      const expectedRootIdentity = job.processIdentity ?? null;
+      const ownershipSnapshot = job.ownershipSnapshot ?? null;
+      const ownershipCaptureFailed = job.ownershipCaptureFailed === true;
+      const outcome = await terminate(job.pid ?? Number.NaN, {
+        expectedRootIdentity,
+        ownershipSnapshot,
+        requireVerifiedOwnership: ownershipCaptureFailed
+      });
+      if (outcome?.verified === true) {
+        continue;
+      }
+      const cleanupFailure =
+        ownershipCaptureFailed && !expectedRootIdentity && !ownershipSnapshot?.rootIdentity
+          ? `Job ${job.id} could not be verified as owned and was left alone.`
+          : "Session cleanup could not verify process termination.";
+      const retainedJob = {
+        ...job,
+        phase: "cleanup-pending",
+        cleanupOutcome: outcome,
+        cleanupFailure
+      };
+      writeJobFile(workspaceRoot, job.id, retainedJob);
+      retainedJobs.push(retainedJob);
+    } catch (error) {
+      if (error?.code === "ESRCH") {
+        continue;
+      }
+      const retainedJob = {
+        ...job,
+        phase: "cleanup-pending",
+        cleanupOutcome: {
+          attempted: true,
+          delivered: false,
+          verified: false,
+          degraded: true,
+          survivors: [],
+          survivorIdentities: []
+        },
+        cleanupFailure: error instanceof Error ? error.message : String(error)
+      };
+      writeJobFile(workspaceRoot, job.id, retainedJob);
+      retainedJobs.push(retainedJob);
+      failures.push(error);
     }
   }
 
   saveState(workspaceRoot, {
     ...state,
-    jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
+    jobs: state.jobs.filter((job) => job.sessionId !== sessionId).concat(retainedJobs)
   });
+  if (failures.length > 0) {
+    throw failures[0];
+  }
+  return { verified: retainedJobs.length === 0, failures: [] };
 }
 
 function handleSessionStart(input) {
@@ -96,21 +144,35 @@ async function handleSessionEnd(input) {
   const logFile = brokerSession?.logFile ?? null;
   const sessionDir = brokerSession?.sessionDir ?? null;
   const pid = brokerSession?.pid ?? null;
+  const pidIdentity = brokerSession?.pidIdentity ?? null;
+  const ownershipSnapshot = brokerSession?.ownershipSnapshot ?? null;
+  const requireVerifiedOwnership = brokerSession?.ownershipCaptureFailed === true;
 
   if (brokerEndpoint) {
     await sendBrokerShutdown(brokerEndpoint);
   }
 
-  cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
-  teardownBrokerSession({
+  const jobCleanup = await cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
+  const brokerCleanup = await teardownBrokerSession({
     endpoint: brokerEndpoint,
     pidFile,
     logFile,
     sessionDir,
     pid,
+    pidIdentity,
+    ownershipSnapshot,
+    requireVerifiedOwnership,
     killProcess: terminateProcessTree
   });
-  clearBrokerSession(cwd);
+  if (brokerCleanup?.verified === true) {
+    clearBrokerSession(cwd);
+  }
+  if (jobCleanup?.verified !== true) {
+    throw new Error("Session cleanup remains pending because process termination could not be verified.");
+  }
+  if (brokerCleanup?.verified !== true) {
+    throw new Error("Broker cleanup remains pending because process termination could not be verified.");
+  }
 }
 
 async function main() {
@@ -127,7 +189,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exit(1);
-});
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main().catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exit(1);
+  });
+}

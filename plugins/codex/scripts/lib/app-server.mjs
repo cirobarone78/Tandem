@@ -14,10 +14,11 @@ import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
-import { terminateProcessTree } from "./process.mjs";
+import { captureProcessOwnership, normalizeProcessCleanupOutcome, terminateProcessTree } from "./process.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../../.claude-plugin/plugin.json", import.meta.url);
 const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"));
+const DEFAULT_CLOSE_WAIT_MS = 2000;
 
 export const BROKER_ENDPOINT_ENV = "CODEX_COMPANION_APP_SERVER_ENDPOINT";
 export const BROKER_BUSY_RPC_CODE = -32001;
@@ -63,6 +64,7 @@ class AppServerClientBase {
     this.stderr = "";
     this.closed = false;
     this.exitError = null;
+    this.exitHandler = null;
     /** @type {AppServerNotificationHandler | null} */
     this.notificationHandler = null;
     this.lineBuffer = "";
@@ -75,6 +77,10 @@ class AppServerClientBase {
 
   setNotificationHandler(handler) {
     this.notificationHandler = handler;
+  }
+
+  setExitHandler(handler) {
+    this.exitHandler = handler;
   }
 
   /**
@@ -173,6 +179,7 @@ class AppServerClientBase {
     }
     this.pending.clear();
     this.resolveExit(undefined);
+    this.exitHandler?.(this.exitError);
   }
 
   sendMessage(_message) {
@@ -190,11 +197,11 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     this.proc = spawn("codex", ["app-server"], {
       cwd: this.cwd,
       env: this.options.env ?? process.env,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
       windowsHide: true
     });
-
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
 
@@ -226,12 +233,30 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
       capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
     });
+    try {
+      const captureOwnership = this.options.captureProcessOwnershipImpl ?? captureProcessOwnership;
+      this.ownershipSnapshot =
+        process.platform === "win32"
+          ? null
+          : captureOwnership(this.proc.pid, {
+              cwd: this.cwd,
+              env: this.options.env ?? process.env
+            });
+      this.procIdentity = this.ownershipSnapshot?.rootIdentity ?? null;
+    } catch (error) {
+      this.identityCaptureFailed = true;
+      throw error;
+    }
+    if (process.platform !== "win32" && !this.procIdentity) {
+      this.identityCaptureFailed = true;
+      throw new Error("Unable to capture codex app-server process identity.");
+    }
     this.notify("initialized", {});
   }
 
   async close() {
     if (this.closed) {
-      await this.exitPromise;
+      await this.waitForExit();
       return;
     }
 
@@ -241,28 +266,70 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.readline.close();
     }
 
-    if (this.proc && !this.proc.killed) {
-      this.proc.stdin.end();
-      setTimeout(() => {
-        if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
-          // On Windows with shell: true, the direct child is cmd.exe.
-          // Use terminateProcessTree to kill the entire tree including
-          // the grandchild node process.
-          if (process.platform === "win32") {
-            try {
-              terminateProcessTree(this.proc.pid);
-            } catch {
-              // Best-effort cleanup inside an unref'd timer — swallow errors
-              // to avoid crashing the host process during shutdown.
-            }
-          } else {
-            this.proc.kill("SIGTERM");
+    if (this.proc) {
+      try {
+        this.proc.stdin.end();
+      } catch {
+        // The child may have closed its input before cleanup began.
+      }
+      if (process.platform === "win32") {
+        setTimeout(() => {
+          if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
+            void terminateProcessTree(this.proc.pid, {
+              expectedRootIdentity: this.procIdentity,
+              ownershipSnapshot: this.ownershipSnapshot,
+              requireVerifiedOwnership: this.identityCaptureFailed,
+              ownerHoldsLiveHandle: true
+            })
+              .then((outcome) => {
+                this.cleanupOutcome = normalizeProcessCleanupOutcome(outcome);
+              })
+              .catch(() => {
+                // Best-effort cleanup inside an unref'd timer — swallow errors
+                // to avoid crashing the host process during shutdown.
+              });
           }
+        }, 50).unref?.();
+      } else {
+        // The app-server is its own process-group leader on Unix. Terminate
+        // the group so MCP helpers cannot outlive the app-server parent.
+        const outcome = await terminateProcessTree(this.proc.pid, {
+          expectedRootIdentity: this.procIdentity,
+          ownershipSnapshot: this.ownershipSnapshot,
+          requireVerifiedOwnership: this.identityCaptureFailed,
+          ownerHoldsLiveHandle: true,
+          directKillImpl: (signal) => this.proc.kill(signal),
+          warnImpl: () => {}
+        });
+        this.cleanupOutcome = normalizeProcessCleanupOutcome(outcome);
+        if (!outcome.verified) {
+          process.stderr.write(
+            `Warning: unable to verify codex app-server cleanup; surviving PIDs: ${outcome.survivors?.join(", ") || "none known"}.\n`
+          );
         }
-      }, 50).unref?.();
+      }
     }
 
-    await this.exitPromise;
+    const exited = await this.waitForExit();
+    if (!exited) {
+      this.cleanupOutcome = normalizeProcessCleanupOutcome({
+        ...(this.cleanupOutcome ?? {}),
+        attempted: true,
+        verified: false,
+        degraded: true
+      });
+    }
+  }
+
+  async waitForExit() {
+    const timeoutMs = Number.isFinite(this.options.closeWaitMs) ? this.options.closeWaitMs : DEFAULT_CLOSE_WAIT_MS;
+    let timeout;
+    const timedOut = new Promise((resolve) => {
+      timeout = setTimeout(() => resolve(false), timeoutMs);
+    });
+    const exited = await Promise.race([this.exitPromise.then(() => true), timedOut]);
+    clearTimeout(timeout);
+    return exited;
   }
 
   sendMessage(message) {
@@ -348,7 +415,23 @@ export class CodexAppServerClient {
     const client = brokerEndpoint
       ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
       : new SpawnedCodexAppServerClient(cwd, options);
-    await client.initialize();
-    return client;
+    try {
+      await client.initialize();
+      return client;
+    } catch (error) {
+      try {
+        await client.close();
+      } catch {
+        client.cleanupOutcome = {
+          verified: false,
+          survivors: [],
+          degraded: true
+        };
+      }
+      if (client.cleanupOutcome?.verified === false) {
+        error.cleanupOutcome = client.cleanupOutcome;
+      }
+      throw error;
+    }
   }
 }

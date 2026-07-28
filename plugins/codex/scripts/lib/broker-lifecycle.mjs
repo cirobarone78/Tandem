@@ -6,6 +6,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
+import { captureProcessOwnership } from "./process.mjs";
 import { resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
@@ -117,14 +118,22 @@ export async function ensureBrokerSession(cwd, options = {}) {
   }
 
   if (existing) {
-    teardownBrokerSession({
+    const cleanup = await teardownBrokerSession({
       endpoint: existing.endpoint ?? null,
       pidFile: existing.pidFile ?? null,
       logFile: existing.logFile ?? null,
       sessionDir: existing.sessionDir ?? null,
       pid: existing.pid ?? null,
+      pidIdentity: existing.pidIdentity ?? null,
+      ownershipSnapshot: existing.ownershipSnapshot ?? null,
+      requireVerifiedOwnership: existing.ownershipCaptureFailed === true,
       killProcess: options.killProcess ?? null
     });
+    if (cleanup?.verified !== true) {
+      const error = new Error("Broker cleanup is unverified; refusing to start another broker session.");
+      error.code = "BROKER_CLEANUP_UNVERIFIED";
+      throw error;
+    }
     clearBrokerSession(cwd);
   }
 
@@ -145,17 +154,38 @@ export async function ensureBrokerSession(cwd, options = {}) {
     logFile,
     env: options.env ?? process.env
   });
+  const captureOwnership = options.captureProcessOwnershipImpl ?? captureProcessOwnership;
+  let ownershipSnapshot = null;
+  let ownershipCaptureFailed = false;
+  if ((options.platform ?? process.platform) !== "win32") {
+    try {
+      ownershipSnapshot = captureOwnership(child.pid ?? Number.NaN, {
+        cwd,
+        env: options.env ?? process.env,
+        platform: options.platform
+      });
+      ownershipCaptureFailed = !ownershipSnapshot?.rootIdentity;
+    } catch {
+      ownershipCaptureFailed = true;
+    }
+  }
 
   const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000);
   if (!ready) {
-    teardownBrokerSession({
+    const cleanup = await teardownBrokerSession({
       endpoint,
       pidFile,
       logFile,
       sessionDir,
       pid: child.pid ?? null,
+      pidIdentity: ownershipSnapshot?.rootIdentity ?? null,
+      ownershipSnapshot,
+      requireVerifiedOwnership: ownershipCaptureFailed,
       killProcess: options.killProcess ?? null
     });
+    if (cleanup?.verified !== true) {
+      return null;
+    }
     return null;
   }
 
@@ -164,18 +194,57 @@ export async function ensureBrokerSession(cwd, options = {}) {
     pidFile,
     logFile,
     sessionDir,
-    pid: child.pid ?? null
+    pid: child.pid ?? null,
+    pidIdentity: ownershipSnapshot?.rootIdentity ?? null,
+    ownershipSnapshot,
+    ownershipCaptureFailed
   };
   saveBrokerSession(cwd, session);
   return session;
 }
 
-export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessionDir = null, pid = null, killProcess = null }) {
+export async function teardownBrokerSession({
+  endpoint = null,
+  pidFile,
+  logFile,
+  sessionDir = null,
+  pid = null,
+  pidIdentity = null,
+  ownershipSnapshot = null,
+  requireVerifiedOwnership = false,
+  killProcess = null
+}) {
+  let cleanupOutcome = {
+    attempted: false,
+    delivered: false,
+    verified: true,
+    degraded: false,
+    method: null,
+    targets: [],
+    targetIdentities: [],
+    survivors: [],
+    survivorIdentities: []
+  };
   if (Number.isFinite(pid) && killProcess) {
     try {
-      killProcess(pid);
-    } catch {
-      // Ignore missing or already-exited broker processes.
+      const outcome = await killProcess(pid, {
+        expectedRootIdentity: pidIdentity,
+        ownershipSnapshot,
+        requireVerifiedOwnership
+      });
+      cleanupOutcome = outcome ?? {
+        ...cleanupOutcome,
+        attempted: true,
+        verified: false,
+        degraded: true
+      };
+    } catch (error) {
+      if (error?.code !== "ESRCH" && error?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+    if (cleanupOutcome.verified !== true) {
+      return cleanupOutcome;
     }
   }
 
@@ -206,4 +275,5 @@ export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessi
       // Ignore non-empty or missing directories.
     }
   }
+  return cleanupOutcome;
 }

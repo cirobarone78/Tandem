@@ -4,12 +4,30 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 import { parseArgs } from "./lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
+import { getLiveProcessPids, normalizeProcessCleanupOutcome, terminateProcessGroup } from "./lib/process.mjs";
 
+const DEFAULT_CHILD_IDLE_MS = 5 * 60 * 1000;
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
+const BROKER_CLEANUP_UNVERIFIED_RPC_CODE = -32002;
+const BROKER_SHUTDOWN_RPC_CODE = -32003;
+
+export function isBrokerRequestAllowedDuringShutdown(shuttingDown, message) {
+  return !shuttingDown || message?.method === "broker/shutdown";
+}
+
+function resolveChildIdleMs(env = process.env) {
+  const raw = env.CODEX_COMPANION_BROKER_CHILD_IDLE_MS;
+  if (raw == null || raw === "") {
+    return DEFAULT_CHILD_IDLE_MS;
+  }
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_CHILD_IDLE_MS;
+}
 
 function buildStreamThreadIds(method, params, result) {
   const threadIds = new Set();
@@ -31,6 +49,15 @@ function send(socket, message) {
     return;
   }
   socket.write(`${JSON.stringify(message)}\n`);
+}
+
+function flushSocket(socket) {
+  if (socket.destroyed) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    socket.write("", () => resolve(true));
+  });
 }
 
 function isInterruptRequest(message) {
@@ -65,62 +92,265 @@ async function main() {
   const pidFile = options["pid-file"] ? path.resolve(options["pid-file"]) : null;
   writePidFile(pidFile);
 
-  const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
+  const childIdleMs = resolveChildIdleMs();
+  let appClient = null;
+  let appClientStartPromise = null;
+  let appClientClosePromise = null;
+  let childIdleTimer = null;
+  let inFlightRequests = 0;
+  let shutdownPromise = null;
+  let shuttingDown = false;
   let activeRequestSocket = null;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
+  let activeStreamRunning = false;
+  let blockedCleanup = null;
   const sockets = new Set();
+
+  function cancelChildIdleClose() {
+    if (childIdleTimer) {
+      clearTimeout(childIdleTimer);
+      childIdleTimer = null;
+    }
+  }
+
+  function hasActiveWork() {
+    return (
+      sockets.size > 0 ||
+      inFlightRequests > 0 ||
+      activeRequestSocket !== null ||
+      activeStreamRunning
+    );
+  }
+
+  function clearStreamState() {
+    activeStreamRunning = false;
+    activeStreamSocket = null;
+    activeStreamThreadIds = null;
+  }
+
+  function recordUnverifiedCleanup(client) {
+    const outcome = client.cleanupOutcome;
+    if (!outcome || outcome.verified !== false) {
+      return;
+    }
+    const survivors = outcome.survivors ?? [];
+    blockedCleanup = {
+      degraded: Boolean(outcome.degraded) || survivors.length === 0,
+      survivors,
+      survivorIdentities: outcome.survivorIdentities ?? []
+    };
+    process.stderr.write(
+      `Warning: shared Codex broker will not spawn a replacement after unverified cleanup; surviving PIDs: ${survivors.join(", ") || "none known"}.\n`
+    );
+  }
+
+  async function closeAppClient() {
+    cancelChildIdleClose();
+    clearStreamState();
+    if (appClientStartPromise) {
+      await appClientStartPromise.catch(() => {});
+    }
+    if (appClientClosePromise) {
+      await appClientClosePromise;
+      return;
+    }
+    const client = appClient;
+    appClient = null;
+    if (!client) {
+      return;
+    }
+    appClientClosePromise = client
+      .close()
+      .then(() => {
+        recordUnverifiedCleanup(client);
+      })
+      .catch((error) => {
+        blockedCleanup = { degraded: true, survivors: [] };
+        process.stderr.write(`Warning: shared Codex broker cleanup failed: ${error.message}. No replacement child will be spawned.\n`);
+      })
+      .finally(() => {
+        appClientClosePromise = null;
+      });
+    await appClientClosePromise;
+  }
+
+  function scheduleChildIdleClose() {
+    cancelChildIdleClose();
+    if (!appClient || hasActiveWork()) {
+      return;
+    }
+    childIdleTimer = setTimeout(() => {
+      childIdleTimer = null;
+      if (hasActiveWork()) {
+        return;
+      }
+      void closeAppClient();
+    }, childIdleMs);
+    childIdleTimer.unref?.();
+  }
 
   function clearSocketOwnership(socket) {
     if (activeRequestSocket === socket) {
       activeRequestSocket = null;
     }
     if (activeStreamSocket === socket) {
+      // Detach only the notification socket. The turn may still be running in
+      // the app-server; stream state is cleared on turn/completed, on a
+      // streaming request error, on child exit, or when the child is released.
       activeStreamSocket = null;
-      activeStreamThreadIds = null;
     }
   }
 
   function routeNotification(message) {
     const target = activeRequestSocket ?? activeStreamSocket;
-    if (!target) {
-      return;
+    if (target) {
+      send(target, message);
     }
-    send(target, message);
-    if (message.method === "turn/completed" && activeStreamSocket === target) {
+    if (message.method === "turn/completed" && activeStreamRunning) {
       const threadId = message.params?.threadId ?? null;
       if (!threadId || !activeStreamThreadIds || activeStreamThreadIds.has(threadId)) {
+        const streamSocket = activeStreamSocket;
+        activeStreamRunning = false;
         activeStreamSocket = null;
         activeStreamThreadIds = null;
-        if (activeRequestSocket === target) {
+        if (activeRequestSocket === streamSocket) {
           activeRequestSocket = null;
         }
+        scheduleChildIdleClose();
       }
     }
   }
 
-  async function shutdown(server) {
-    for (const socket of sockets) {
-      socket.end();
-    }
-    await appClient.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
-    if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
-      fs.unlinkSync(listenTarget.path);
-    }
-    if (pidFile && fs.existsSync(pidFile)) {
-      fs.unlinkSync(pidFile);
+  function ensureCleanupSafeToSpawn() {
+    if (blockedCleanup) {
+      if (blockedCleanup.survivors.length > 0) {
+        const liveSurvivors = getLiveProcessPids(blockedCleanup.survivors, {
+          identities: blockedCleanup.survivorIdentities
+        });
+        if (liveSurvivors.length > 0) {
+          const error = new Error(`Shared Codex broker cleanup is unverified; surviving PIDs: ${liveSurvivors.join(", ")}.`);
+          error.rpcCode = BROKER_CLEANUP_UNVERIFIED_RPC_CODE;
+          throw error;
+        }
+        blockedCleanup = null;
+      } else if (blockedCleanup.degraded) {
+        const error = new Error("Shared Codex broker cleanup is unverified; refusing to spawn a replacement child.");
+        error.rpcCode = BROKER_CLEANUP_UNVERIFIED_RPC_CODE;
+        throw error;
+      } else {
+        blockedCleanup = null;
+      }
     }
   }
 
-  appClient.setNotificationHandler(routeNotification);
+  async function getAppClient() {
+    if (shuttingDown) {
+      const error = new Error("Shared Codex broker is shutting down.");
+      error.rpcCode = BROKER_SHUTDOWN_RPC_CODE;
+      throw error;
+    }
+    cancelChildIdleClose();
+    ensureCleanupSafeToSpawn();
+    if (appClient) {
+      return appClient;
+    }
+    if (appClientClosePromise) {
+      await appClientClosePromise;
+      if (shuttingDown) {
+        const error = new Error("Shared Codex broker is shutting down.");
+        error.rpcCode = BROKER_SHUTDOWN_RPC_CODE;
+        throw error;
+      }
+      ensureCleanupSafeToSpawn();
+    }
+    if (!appClientStartPromise) {
+      appClientStartPromise = CodexAppServerClient.connect(cwd, { disableBroker: true })
+        .then((client) => {
+          appClient = client;
+          client.setNotificationHandler(routeNotification);
+          const childPid = client.proc?.pid ?? null;
+          client.setExitHandler(() => {
+            clearStreamState();
+            if (appClient === client) {
+              appClient = null;
+            }
+            if (!client.closed && childPid != null && process.platform !== "win32") {
+              // The child is a detached process-group leader; on an unexpected
+              // exit its surviving helpers reparent away from the broker, so
+              // reclaim the group before allowing a replacement to spawn.
+              appClientClosePromise = terminateProcessGroup(childPid, {
+                ownershipSnapshot: client.ownershipSnapshot
+              })
+                .then((outcome) => {
+                  client.cleanupOutcome = normalizeProcessCleanupOutcome(outcome);
+                  recordUnverifiedCleanup(client);
+                })
+                .catch((error) => {
+                  blockedCleanup = { degraded: true, survivors: [] };
+                  process.stderr.write(`Warning: shared Codex broker could not reclaim exited app-server group: ${error.message}. No replacement child will be spawned.\n`);
+                })
+                .finally(() => {
+                  appClientClosePromise = null;
+                });
+            }
+            scheduleChildIdleClose();
+          });
+          return client;
+        })
+        .catch((error) => {
+          if (error.cleanupOutcome) {
+            recordUnverifiedCleanup({ cleanupOutcome: error.cleanupOutcome });
+          }
+          throw error;
+        })
+        .finally(() => {
+          appClientStartPromise = null;
+        });
+    }
+    return appClientStartPromise;
+  }
+
+  async function shutdown(server) {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
+    shuttingDown = true;
+    const serverClosePromise = new Promise((resolve) => {
+      server.close(resolve);
+    });
+    shutdownPromise = (async () => {
+      cancelChildIdleClose();
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await closeAppClient();
+      await serverClosePromise;
+      if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
+        fs.unlinkSync(listenTarget.path);
+      }
+      if (pidFile && fs.existsSync(pidFile)) {
+        fs.unlinkSync(pidFile);
+      }
+    })();
+    return shutdownPromise;
+  }
 
   const server = net.createServer((socket) => {
+    if (shuttingDown) {
+      socket.destroy();
+      return;
+    }
+    cancelChildIdleClose();
     sockets.add(socket);
     socket.setEncoding("utf8");
     let buffer = "";
 
     socket.on("data", async (chunk) => {
+      if (shuttingDown) {
+        socket.destroy();
+        return;
+      }
       buffer += chunk;
       let newlineIndex = buffer.indexOf("\n");
       while (newlineIndex !== -1) {
@@ -158,9 +388,22 @@ async function main() {
         }
 
         if (message.id !== undefined && message.method === "broker/shutdown") {
+          shuttingDown = true;
           send(socket, { id: message.id, result: {} });
+          await flushSocket(socket);
           await shutdown(server);
           process.exit(0);
+        }
+
+        if (!isBrokerRequestAllowedDuringShutdown(shuttingDown, message)) {
+          if (message.id !== undefined) {
+            send(socket, {
+              id: message.id,
+              error: buildJsonRpcError(BROKER_SHUTDOWN_RPC_CODE, "Shared Codex broker is shutting down.")
+            });
+          }
+          socket.destroy();
+          continue;
         }
 
         if (message.id === undefined) {
@@ -168,10 +411,11 @@ async function main() {
         }
 
         const allowInterruptDuringActiveStream =
-          isInterruptRequest(message) && activeStreamSocket && activeStreamSocket !== socket && !activeRequestSocket;
+          isInterruptRequest(message) && activeStreamRunning && activeStreamSocket !== socket && !activeRequestSocket;
 
         if (
-          ((activeRequestSocket && activeRequestSocket !== socket) || (activeStreamSocket && activeStreamSocket !== socket)) &&
+          ((activeRequestSocket && activeRequestSocket !== socket) ||
+            (activeStreamRunning && activeStreamSocket !== socket)) &&
           !allowInterruptDuringActiveStream
         ) {
           send(socket, {
@@ -182,26 +426,37 @@ async function main() {
         }
 
         if (allowInterruptDuringActiveStream) {
+          inFlightRequests += 1;
           try {
-            const result = await appClient.request(message.method, message.params ?? {});
+            const client = await getAppClient();
+            const result = await client.request(message.method, message.params ?? {});
             send(socket, { id: message.id, result });
           } catch (error) {
             send(socket, {
               id: message.id,
               error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
             });
+          } finally {
+            inFlightRequests -= 1;
+            scheduleChildIdleClose();
           }
           continue;
         }
 
         const isStreaming = STREAMING_METHODS.has(message.method);
         activeRequestSocket = socket;
+        if (isStreaming) {
+          activeStreamRunning = true;
+          activeStreamSocket = socket;
+          activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, null);
+        }
+        inFlightRequests += 1;
 
         try {
-          const result = await appClient.request(message.method, message.params ?? {});
+          const client = await getAppClient();
+          const result = await client.request(message.method, message.params ?? {});
           send(socket, { id: message.id, result });
-          if (isStreaming) {
-            activeStreamSocket = socket;
+          if (isStreaming && activeStreamRunning && activeStreamSocket === socket) {
             activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
           }
           if (activeRequestSocket === socket) {
@@ -215,9 +470,12 @@ async function main() {
           if (activeRequestSocket === socket) {
             activeRequestSocket = null;
           }
-          if (activeStreamSocket === socket && !isStreaming) {
-            activeStreamSocket = null;
+          if (isStreaming) {
+            clearStreamState();
           }
+        } finally {
+          inFlightRequests -= 1;
+          scheduleChildIdleClose();
         }
       }
     });
@@ -225,11 +483,13 @@ async function main() {
     socket.on("close", () => {
       sockets.delete(socket);
       clearSocketOwnership(socket);
+      scheduleChildIdleClose();
     });
 
     socket.on("error", () => {
       sockets.delete(socket);
       clearSocketOwnership(socket);
+      scheduleChildIdleClose();
     });
   });
 
@@ -246,7 +506,9 @@ async function main() {
   server.listen(listenTarget.path);
 }
 
-main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exit(1);
-});
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+  main().catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exit(1);
+  });
+}
